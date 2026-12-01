@@ -36,3 +36,7 @@ python3 report.py   # regenerates results/REPORT.md
 Add runners for the Go, Rust, Java, Kotlin, C#, Ruby, PHP and Swift SDKs, and add match-direction vectors (`match(expand(v)) == v`).
 
 AI disclosure: built with Claude assistance; reviewed and run by the author.
+
+## License
+
+MIT for this repo's code and reports ([LICENSE](LICENSE)). The test vectors in `vectors/` are copied from uri-templates/uritemplate-test and stay under their own Apache 2.0 license ([vectors/LICENSE](vectors/LICENSE)).
