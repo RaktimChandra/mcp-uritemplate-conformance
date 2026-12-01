@@ -1,0 +1,151 @@
+From 5217bddfca306853e78f6b242a3fca5ee8cb746d Mon Sep 17 00:00:00 2001
+From: Raktim Chandra <raktimchandra26@gmail.com>
+Date: Wed, 2 Dec 2026 03:37:02 +0530
+Subject: [PATCH] =?UTF-8?q?fix(uri-template):=20pct-encode=20literals=20pe?=
+ =?UTF-8?q?r=20RFC=206570=20=C2=A73.1=20and=20accept=20IRI=20or=20URI=20fo?=
+ =?UTF-8?q?rm=20in=20match()?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reference patch for modelcontextprotocol/python-sdk#3526 (already reported upstream).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/mcp/shared/uri_template.py    | 42 +++++++++++++++++++++++
+ tests/shared/test_uri_template.py | 55 +++++++++++++++++++++++++++++++
+ 2 files changed, 97 insertions(+)
+
+diff --git a/src/mcp/shared/uri_template.py b/src/mcp/shared/uri_template.py
+index 20d6fa9..33ffbd1 100644
+--- a/src/mcp/shared/uri_template.py
++++ b/src/mcp/shared/uri_template.py
+@@ -77,6 +77,40 @@ DEFAULT_MAX_URI_LENGTH = 65_536
+ # RFC 3986 reserved characters, kept unencoded by {+var} and {#var}.
+ _RESERVED = ":/?#[]@!$&'()*+,;="
+ 
++# RFC 3986 unreserved characters.
++_UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
++_URI_SAFE = frozenset(_UNRESERVED + _RESERVED)
++_HEXDIG = frozenset("0123456789abcdefABCDEF")
++
++
++def _encode_uri_chars(text: str) -> str:
++    """Percent-encode characters that may not appear anywhere in a URI.
++
++    Implements the literal-expansion rule of RFC 6570 §3.1: unreserved
++    and reserved characters, and existing ``%XX`` triplets, are copied
++    unchanged; every other character (spaces, non-ASCII text, ``<``,
++    ``"``, a ``%`` not starting a triplet, ...) is UTF-8 encoded and
++    percent-encoded. Applied to template literals at parse time and to
++    the URI at the start of :meth:`UriTemplate.match`, so a template such
++    as ``notes://খবর/{id}`` matches both the IRI form a person types and
++    the percent-encoded form a URI library sends. Characters that are
++    structural for matching (``/``, ``?``, ``#``, ``&``, ...) are all
++    reserved, so this never changes how the scan splits a URI.
++    """
++    if all(c in _URI_SAFE for c in text):
++        return text  # fast path: already a plain URI
++    out: list[str] = []
++    i, n = 0, len(text)
++    while i < n:
++        c = text[i]
++        if c == "%" and i + 2 < n and text[i + 1] in _HEXDIG and text[i + 2] in _HEXDIG:
++            out.append(text[i : i + 3])
++            i += 3
++            continue
++        out.append(c if c in _URI_SAFE else quote(c, safe=""))
++        i += 1
++    return "".join(out)
++
+ 
+ @dataclass(frozen=True)
+ class _OperatorSpec:
+@@ -351,6 +385,10 @@ class UriTemplate:
+             )
+ 
+         parts, variables = _parse(template, max_variables=max_variables)
++        # RFC 6570 §3.1: literal characters not allowed in a URI are
++        # percent-encoded on expansion; store them encoded so expand() and
++        # the match scan agree on one canonical form.
++        parts = [_encode_uri_chars(p) if isinstance(p, str) else p for p in parts]
+ 
+         # Trailing {?...}/{&...} expressions are split off and matched as
+         # a query string (order-agnostic, partial, extras ignored) rather
+@@ -518,6 +556,10 @@ class UriTemplate:
+         if len(uri) > max_uri_length:
+             return None
+ 
++        # Accept IRI input (raw non-ASCII, spaces) and its percent-encoded
++        # URI form alike by comparing both in the encoded form literals use.
++        uri = _encode_uri_chars(uri)
++
+         if self._query_variables:
+             # Two-phase: scan matches the path, the query is split and
+             # decoded manually. Query params may be partial, reordered,
+diff --git a/tests/shared/test_uri_template.py b/tests/shared/test_uri_template.py
+index cddbb82..50c9589 100644
+--- a/tests/shared/test_uri_template.py
++++ b/tests/shared/test_uri_template.py
+@@ -1001,3 +1001,58 @@ def test_match_never_raises() -> None:
+     # Floor the call count so the property can never go vacuous: a future
+     # change that rejects every generated template would otherwise pass silently.
+     assert calls >= 4000
++
++
++@pytest.mark.parametrize(
++    ("template", "variables", "expected"),
++    [
++        # RFC 6570 §3.1 and uritemplate-test "Additional Examples 8: Literal Encoding"
++        ("café/{var}", {"var": "value"}, "caf%C3%A9/value"),
++        ("notes://খবর/{id}", {"id": "1"}, "notes://%E0%A6%96%E0%A6%AC%E0%A6%B0/1"),
++        ("notes://my notes/{id}", {"id": "2"}, "notes://my%20notes/2"),
++        ("a<b>/{x}", {"x": "1"}, "a%3Cb%3E/1"),
++        # Existing triplets and reserved characters are copied unchanged.
++        ("files/%7Euser/{x}", {"x": "1"}, "files/%7Euser/1"),
++        ("q:/a;b=c/{x}", {"x": "1"}, "q:/a;b=c/1"),
++        # A '%' that does not start a triplet is itself encoded.
++        ("100%/{x}", {"x": "1"}, "100%25/1"),
++    ],
++)
++def test_expand_percent_encodes_literals_not_allowed_in_uris(
++    template: str, variables: dict[str, str], expected: str
++) -> None:
++    assert UriTemplate.parse(template).expand(variables) == expected
++
++
++@pytest.mark.parametrize(
++    ("template", "uris", "expected"),
++    [
++        (
++            "notes://খবর/{id}",
++            ["notes://খবর/1", "notes://%E0%A6%96%E0%A6%AC%E0%A6%B0/1"],
++            {"id": "1"},
++        ),
++        ("notes://my notes/{id}", ["notes://my notes/2", "notes://my%20notes/2"], {"id": "2"}),
++        ("café/{name}{?lang}", ["café/x?lang=bn", "caf%C3%A9/x?lang=bn"], {"name": "x", "lang": "bn"}),
++    ],
++)
++def test_match_accepts_iri_and_percent_encoded_forms_of_literals(
++    template: str, uris: list[str], expected: dict[str, str]
++) -> None:
++    t = UriTemplate.parse(template)
++    for uri in uris:
++        assert t.match(uri) == expected, uri
++    # And the round trip through the template's own expansion holds.
++    assert t.match(t.expand(expected)) == expected
++
++
++def test_template_string_is_kept_as_authored() -> None:
++    t = UriTemplate.parse("notes://খবর/{id}")
++    assert str(t) == "notes://খবর/{id}"
++    assert t.template == "notes://খবর/{id}"
++
++
++def test_match_decodes_non_ascii_variable_values_unchanged() -> None:
++    t = UriTemplate.parse("notes://{topic}/{id}")
++    assert t.match("notes://খবর/1") == {"topic": "খবর", "id": "1"}
++    assert t.match("notes://%E0%A6%96%E0%A6%AC%E0%A6%B0/1") == {"topic": "খবর", "id": "1"}
+-- 
+2.43.0
+
