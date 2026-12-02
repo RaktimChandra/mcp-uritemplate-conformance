@@ -13,6 +13,8 @@ MCP servers advertise resources as RFC 6570 templates (`resources/templates/list
 
 The Python SDK rejects the RFC features it does not support. The TypeScript SDK accepts every template and expands 44 vectors incorrectly. Each failure class already has an upstream issue or PR (linked in the report), so this repo adds a single regression view, not new bug reports.
 
+**Re-checked 2 Dec 2026:** the released `mcp` 2.3.0 on PyPI gives the same result as python-sdk @77001c9 (59 pass, 1 fail, 31 unsupported, 26 skipped). typescript-sdk `main` is still at 5ee54ee, so its result stands.
+
 ## Run it
 
 ```bash
